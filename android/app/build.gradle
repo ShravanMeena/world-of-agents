@@ -116,4 +116,165 @@ dependencies {
     } else {
         implementation jscFlavor
     }
+
+    // Firebase BoM to keep Firebase libs aligned (safe default)
+    implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
 }
+
+// Ensure third-party codegen artifacts are generated before native configure/build
+afterEvaluate {
+    def subprojectsToCodegen = [
+            ':react-native-gesture-handler',
+            ':react-native-reanimated',
+            ':react-native-async-storage_async-storage',
+    ]
+    def codegenTasks = []
+    subprojectsToCodegen.each { path ->
+        try {
+            def p = project(path)
+            def t = p.tasks.findByName('generateCodegenArtifactsFromSchema')
+            if (t != null) {
+                codegenTasks << t
+            }
+        } catch (Throwable ignored) { }
+    }
+    // Hook into preBuild so codegen runs before any externalNativeBuild/CMake config
+    if (codegenTasks.size() > 0) {
+        tasks.matching { it.name in ['preDebugBuild', 'preReleaseBuild', 'preBuild'] }.configureEach { t ->
+            t.dependsOn(codegenTasks)
+        }
+        // Ensure codegen has run before any external native build tasks, including clean variants
+        tasks.matching { it.name.startsWith('externalNativeBuild') }.configureEach { t ->
+            t.dependsOn(codegenTasks)
+        }
+    }
+
+    // Patch generated Android-autolinking.cmake:
+    // - Guard add_subdirectory with EXISTS
+    // - Build AUTOLINKED_LIBRARIES dynamically from existing dirs
+    // - Idempotent on repeated runs
+    tasks.register('patchAutolinkingCmake') {
+        doLast {
+            def cmakeFile = file("$buildDir/generated/autolinking/src/main/jni/Android-autolinking.cmake")
+            if (!cmakeFile.exists()) return
+            def original = cmakeFile.getText('UTF-8')
+            def lines = original.readLines()
+            def out = new StringBuilder()
+
+            // Track whether we're already inside a guard to avoid re-wrapping
+            boolean inExistsGuard = false
+            boolean suppressAutolinkSetBlock = false
+            boolean wroteAutolinkInit = false
+
+            lines.each { line ->
+                def trimmed = line.trim()
+
+                // Fix previously bad guards like: if (EXISTS "path" token)
+                def badIfMatcher = (trimmed =~ /^if\s*\(\s*EXISTS\s+\"([^\"]+)\"\s+\S+\s*\)$/)
+                if (badIfMatcher.matches()) {
+                    def src = badIfMatcher[0][1]
+                    out.append("if (EXISTS \"${src}\")\n")
+                    inExistsGuard = true
+                    return
+                }
+
+                // Entering a proper EXISTS guard
+                if (trimmed ==~ /^if\s*\(\s*EXISTS\s+\"[^\"]+\"\s*\)$/) {
+                    inExistsGuard = true
+                    out.append(line).append('\n')
+                    return
+                }
+
+                // Leaving any guard
+                if (trimmed == 'endif()') {
+                    inExistsGuard = false
+                    out.append(line).append('\n')
+                    return
+                }
+
+                // Replace the static AUTOLINKED_LIBRARIES block with a dynamic, initially empty list
+                if (!suppressAutolinkSetBlock && trimmed.startsWith('set(AUTOLINKED_LIBRARIES')) {
+                    suppressAutolinkSetBlock = true
+                    if (!wroteAutolinkInit) {
+                        out.append('set(AUTOLINKED_LIBRARIES)\n')
+                        wroteAutolinkInit = true
+                    }
+                    return
+                }
+                if (suppressAutolinkSetBlock) {
+                    // Skip until closing paren of the set() block
+                    if (trimmed == ')') {
+                        suppressAutolinkSetBlock = false
+                    }
+                    return
+                }
+
+                // Wrap add_subdirectory lines that are not already inside a guard
+                if (trimmed.startsWith('add_subdirectory(') && trimmed.endsWith(')')) {
+                    if (inExistsGuard) {
+                        // Already guarded; keep as-is
+                        out.append(line).append('\n')
+                        // If we can infer the library name, append it to AUTOLINKED_LIBRARIES here for safety
+                        def m2 = (trimmed =~ /add_subdirectory\(\"[^\"]+\"\s+(\S+)\)/)
+                        if (m2.matches()) {
+                            def bin = m2[0][1]
+                            def base = bin.replace('_autolinked_build','').replace('_cxxmodule_autolinked_build','')
+                            // Only append for codegen-style libs
+                            if (!bin.endsWith('_cxxmodule_autolinked_build')) {
+                                out.append("list(APPEND AUTOLINKED_LIBRARIES react_codegen_${base})\n")
+                            }
+                        }
+                    } else {
+                        // Parse: add_subdirectory("<src>" [<binary_dir>])
+                        def m = (trimmed =~ /add_subdirectory\(\"([^\"]+)\"\s*(\S+)?\)/)
+                        if (m.matches()) {
+                            def src = m[0][1]
+                            def bin = (m[0].size() > 2 && m[0][2] != null) ? m[0][2] : ''
+                            out.append("if (EXISTS \"${src}\")\n")
+                            out.append("  add_subdirectory(\"${src}\"${bin ? " ${bin}" : ""})\n")
+                            // Add corresponding library to AUTOLINKED_LIBRARIES only when src exists
+                            if (bin) {
+                                def base = bin.replace('_autolinked_build','').replace('_cxxmodule_autolinked_build','')
+                                if (!bin.endsWith('_cxxmodule_autolinked_build')) {
+                                    out.append("  list(APPEND AUTOLINKED_LIBRARIES react_codegen_${base})\n")
+                                }
+                            }
+                            out.append("endif()\n")
+                        } else {
+                            // Fallback: keep original line
+                            out.append(line).append('\n')
+                        }
+                    }
+                    return
+                }
+
+                // For target_link_libraries, guard only if target exists; keep idempotent
+                if (trimmed.startsWith('target_link_libraries(') && trimmed.endsWith(')')) {
+                    def inside = trimmed.substring('target_link_libraries('.length(), trimmed.length() - 1)
+                    def parts = inside.split(/\s+/)
+                    if (parts.length > 0) {
+                        def target = parts[0]
+                        out.append("if (TARGET ${target})\n")
+                        out.append("  target_link_libraries(${inside})\n")
+                        out.append("endif()\n")
+                    } else {
+                        out.append(line).append('\n')
+                    }
+                    return
+                }
+
+                // Default: pass-through
+                out.append(line).append('\n')
+            }
+            cmakeFile.write(out.toString(), 'UTF-8')
+        }
+    }
+
+    // Ensure patch runs before any external native build (config & clean)
+    tasks.matching { it.name.startsWith('externalNativeBuild') }.configureEach { t ->
+        t.dependsOn(tasks.named('patchAutolinkingCmake'))
+    }
+}
+
+// Apply Google Services plugin to enable Firebase (requires google-services.json)
+apply plugin: "com.google.gms.google-services"

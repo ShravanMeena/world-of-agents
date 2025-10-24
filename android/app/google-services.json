@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "209293816023",
+    "project_id": "devpunyageeta",
+    "storage_bucket": "devpunyageeta.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:209293816023:android:cc7d458f1a1768d01ec092",
+        "android_client_info": {
+          "package_name": "com.geetadevpunya"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBofb-dKYDSAP7EPD6DMGIcaFoSEJtvgRk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
